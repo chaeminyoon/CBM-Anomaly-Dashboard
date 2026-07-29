@@ -172,14 +172,19 @@ python evaluation/synthetic_fault_eval.py
 **설정**(모델 정보, 임계값 조정). 컨테이너 배포용 `Dockerfile` 포함;
 [docs/AWS_DEPLOYMENT.md](docs/AWS_DEPLOYMENT.md) 참고.
 
-**메인 모니터링 화면** — KPI, 경보 임계값 대비 점수 분포, 이상 기여 상위 센서,
-점수 타임라인, 이동 이상률:
+**메인 모니터링 화면** — KPI, 경보 임계값 대비 점수 분포(음영: 운전점별 임계값
+범위), 이상 기여 상위 센서, 임계값이 RPM을 따라 움직이는 점수 타임라인, 이동
+이상률. 표시되는 경보와 차트에 그려진 임계값은 **같은 보정 규칙**에서 나옵니다:
 
 ![Main dashboard](docs/screenshots/dashboard_main.png)
 
 | 실시간 탐지 (라이브 판정) | 일별 이상 트렌드 분석 |
 |---|---|
 | ![Real-time detection](docs/screenshots/realtime_detection.png) | ![Statistics & trends](docs/screenshots/statistics_trends.png) |
+
+위 탐지 화면이 조건부 임계값이 실제로 하는 일입니다: 120 RPM에서 +3σ 진동 값은
+점수 −0.532로 임계값 −0.476을 넘어 고장으로 판정되지만, 같은 점수라도 134 RPM
+(임계값 −0.568)에서는 정상 운전 잡음으로 통과합니다.
 
 ## 한계
 

@@ -186,14 +186,20 @@ score in bulk), **Statistics & Trends** (anomaly-rate history), and **Settings**
 (model info, threshold tuning). A `Dockerfile` is included for containerized
 deployment; see [docs/AWS_DEPLOYMENT.md](docs/AWS_DEPLOYMENT.md).
 
-**Main monitoring view** — KPIs, score distribution vs. alert threshold,
-top anomaly-contributing sensors, score timeline, rolling anomaly rate:
+**Main monitoring view** — KPIs, score distribution against the alert threshold
+(shaded: its range across operating points), top anomaly-contributing sensors, the
+score timeline with the threshold tracking RPM, and the rolling anomaly rate. The
+alarms shown and the threshold drawn come from the same calibrated rule:
 
 ![Main dashboard](docs/screenshots/dashboard_main.png)
 
 | Real-time detection with live verdict | Daily anomaly trend analysis |
 |---|---|
 | ![Real-time detection](docs/screenshots/realtime_detection.png) | ![Statistics & trends](docs/screenshots/statistics_trends.png) |
+
+The detection above is the conditional threshold doing its job: a +3σ vibration
+reading at 120 RPM scores −0.532 against a threshold of −0.476 and is flagged, while
+the same score at 134 RPM (threshold −0.568) would pass as normal operating noise.
 
 ## Limitations
 
