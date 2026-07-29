@@ -78,6 +78,67 @@ Run `python evaluation/synthetic_fault_eval.py` to reproduce:
   rate, 10.9%). Sequence models need faults with temporal structure — e.g. transient
   events — to justify themselves over point-wise models.
 
+## Threshold calibration — one cutoff is not one false-alarm rate
+
+The rule above ("95th percentile of training scores") delivers its nominal 5%
+false-alarm rate *on average*. But shaft vibration scales with RPM², so a healthy
+shaft scores differently at different throttle settings. Splitting the healthy test
+windows by RPM quartile exposes what the average hides:
+
+| Threshold rule | PR-AUC | F1 | False-alarm rate by RPM quartile (low → high) | Spread |
+|---|---|---|---|---|
+| Static q95 (baseline) | 0.845 | 0.82 | 27.8% · 0.0% · 0.2% · 5.9% | 27.8 pt |
+| POT / EVT (q=0.05) | 0.845 | 0.82 | 27.4% · 0.0% · 0.2% · 5.7% | 27.4 pt |
+| **Conditional on RPM** | **0.905** | 0.78 | 18.5% · 3.2% · 0.7% · 4.4% | **17.8 pt** |
+| Rolling q95 (streaming) | 0.792 | 0.62 | 21.0% · 0.0% · 0.7% · 14.8% | 21.0 pt |
+
+![Dynamic threshold evaluation](docs/analysis/dynamic_threshold_eval.png)
+
+**Root cause.** Only 2.8% of healthy test windows have an RPM below anything seen in
+training (train 105–150, test 90–140) — and **97.6% of those are flagged**, against
+4.7% inside the trained range. The static rule spends most of its alarm budget on
+*unfamiliar operating conditions*, not on machine health.
+
+**What conditioning buys, and what it costs.** Because a threshold rule is just a
+score normalization (`s − threshold`), it can be judged threshold-free: conditioning
+lifts PR-AUC 0.845 → 0.905, so this is a genuine ranking improvement, not a moved
+operating point. The gain concentrates where maintenance actually operates — a
+scarce alarm budget:
+
+| Alarms allowed (of 1,460 healthy windows) | 10 | 20 | 30 | 50 | 106 | 200 |
+|---|---|---|---|---|---|---|
+| Static q95 — F1 | **0.00** | 0.08 | 0.30 | 0.51 | **0.82** | 0.83 |
+| Conditional — F1 | **0.45** | 0.65 | 0.70 | 0.76 | 0.80 | 0.82 |
+
+At a 10-alarm budget the static rule finds *no fault at all* — every one of its top
+alarms is an unfamiliar-RPM window. Conditioning fixes that. Honestly stated: at the
+default, looser operating point (106 alarms) conditioning is slightly **worse**
+(F1 0.82 → 0.80), and it only halves the regime spread rather than removing it,
+because the worst regime lies outside the trained RPM range where no healthy
+calibration data exists. The dashboard therefore warns when a reading falls there
+instead of silently clamping.
+
+**Two rejected alternatives, and why.**
+
+- **POT / EVT** reparametrizes the cutoff as a function of the target false-alarm
+  rate, which is useful for reasoning about it — but it is still one global number,
+  so the ranking is unchanged (PR-AUC 0.845, identical to static). It does not
+  address regime dependence.
+- **Rolling / streaming quantiles** are actively harmful here: the threshold
+  recalibrates on recent data, so a slowly ramping fault drags the alarm level up
+  behind it (right panel above) and PR-AUC drops to 0.792. Excluding flagged windows
+  from the buffer (SPOT-style) avoids the masking but sends the false-alarm rate to
+  26.4%.
+
+**The deeper lesson:** the Dense Autoencoder barely benefits (PR-AUC 0.975 → 0.977)
+because RPM is one of its input features — it reconstructs the operating point and so
+self-conditions already. Regime dependence is better fixed *in the score* than in the
+threshold; conditioning the threshold is the remedy when the score cannot do it
+itself, as with Isolation Forest.
+
+Reproduce with `python evaluation/dynamic_threshold_eval.py`. The dashboard's rule is
+`config.THRESHOLD_MODE` (`conditional` by default; `static` and `pot` available).
+
 ## Repository layout
 
 | Path | Contents |
@@ -86,8 +147,10 @@ Run `python evaluation/synthetic_fault_eval.py` to reproduce:
 | `training/anomaly_cause_analysis.py` | Loads the latest run and attributes each anomaly to its top-deviating sensors |
 | `evaluation/synthetic_data_generator.py` | Physics-informed shaft-vibration simulator (healthy + 4 fault types, labeled) |
 | `evaluation/synthetic_fault_eval.py` | Labeled benchmark: PR-AUC / P / R / F1 per model, per-fault recall |
+| `evaluation/dynamic_threshold_eval.py` | Static vs conditional / POT / rolling thresholds, matched-alarm-budget comparison |
 | `app.py`, `pages/` | Streamlit dashboard: real-time detection, batch analysis, statistics/trends, settings |
 | `utils/model_utils.py` | Model loading (latest MLflow run auto-resolved), prediction, cause attribution |
+| `utils/threshold_utils.py` | Threshold rules: static quantile, RPM-conditional, POT/EVT tail fit |
 | `docs/` | Model selection guide, dashboard guide, visualization guide, AWS deployment notes |
 
 ## Quick start
@@ -134,6 +197,10 @@ top anomaly-contributing sensors, score timeline, rolling anomaly rate:
   under identical conditions**, not absolute field performance.
 - The real-data pipeline remains unsupervised; deploying a model chosen on the
   synthetic benchmark still requires field validation against maintenance logs.
+- Conditional thresholds are calibrated on RPM alone. Real voyages also vary with
+  load, sea state, and fouling, so a field deployment would need those as conditioning
+  variables too — and outside the calibrated range the rule clamps rather than
+  extrapolates, which the dashboard surfaces as a warning instead of a verdict.
 
 ## Related projects
 

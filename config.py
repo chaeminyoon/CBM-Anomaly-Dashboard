@@ -16,8 +16,22 @@ MLFLOW_RUN_ID = None
 DATA_PATH = "preprocessed_shaft_data.parquet"
 
 # Model Configuration
-ANOMALY_THRESHOLD = -0.50  # Isolation Forest score threshold (lower = more anomalous)
+ANOMALY_THRESHOLD = -0.50  # static fallback score threshold (lower = more anomalous)
 CONTAMINATION_RATE = 0.05  # expected anomaly rate used at training time
+
+# Threshold Configuration
+# "static"      one global cutoff calibrated on all healthy training windows
+# "conditional" cutoff calibrated per operating point (see CONDITION_COLUMN) --
+#               a healthy shaft scores differently at different RPM, so a global
+#               cutoff delivers its nominal false-alarm rate only on average
+#               (measured: 0.0%-27.8% across RPM quartiles; 97.6% on windows
+#               whose RPM the model never saw in training)
+# "pot"         generalized-Pareto tail fit; same global cutoff, but expressed
+#               as a function of the target false-alarm rate
+# Reproduce the comparison with: python evaluation/dynamic_threshold_eval.py
+THRESHOLD_MODE = "conditional"
+CONDITION_COLUMN = "RTTN_SPDMTR"  # shaft RPM: the operating point to condition on
+FALSE_ALARM_RATE = 0.05           # target rate on healthy data (all modes)
 
 # Alert Configuration
 ALERT_ENABLED = True

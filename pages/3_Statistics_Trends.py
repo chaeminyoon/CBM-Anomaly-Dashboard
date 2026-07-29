@@ -18,7 +18,7 @@ if sys.platform == 'win32':
 import config
 from utils.model_utils import (
     load_model, load_training_data, prepare_scaler,
-    get_feature_importance
+    get_feature_importance, get_threshold_rule, flag_anomalies
 )
 
 st.set_page_config(
@@ -79,10 +79,12 @@ def prepare_time_series_data():
     df['hour'] = df['timestamp'].dt.hour
     df['day_of_week'] = df['timestamp'].dt.day_name()
 
-    # Get predictions
-    X = scaler.transform(df[feature_cols])
-    df['prediction'] = model.predict(X)
-    df['anomaly_score'] = model.score_samples(X)
+    # Get predictions from the calibrated threshold rule (config.THRESHOLD_MODE)
+    rule = get_threshold_rule(model, scaler, feature_cols, df)
+    predictions, scores, thresholds = flag_anomalies(model, scaler, feature_cols, df, rule)
+    df['prediction'] = predictions
+    df['anomaly_score'] = scores
+    df['threshold'] = thresholds
     df['is_anomaly'] = df['prediction'] == -1
 
     return df

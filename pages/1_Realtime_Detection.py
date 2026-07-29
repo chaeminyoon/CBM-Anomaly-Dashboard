@@ -16,8 +16,9 @@ if sys.platform == 'win32':
 import config
 from utils.model_utils import (
     load_model, load_training_data, prepare_scaler,
-    predict_anomaly, analyze_anomaly_causes
+    predict_anomaly, analyze_anomaly_causes, get_threshold_rule
 )
+from utils import threshold_utils
 
 st.set_page_config(
     page_title="Real-time Detection",
@@ -105,8 +106,13 @@ if input_method == "Manual Input (Top 10 Features)":
         # Prepare data
         input_array = np.array([full_input[feat] for feat in feature_cols])
 
-        # Predict
-        prediction, score = predict_anomaly(model, scaler, feature_cols, input_array)
+        # Predict, then judge against the threshold calibrated for THIS operating
+        # point — a healthy shaft scores differently at different RPM.
+        _, score = predict_anomaly(model, scaler, feature_cols, input_array)
+        rule = get_threshold_rule(model, scaler, feature_cols, df_normal)
+        sample_df = pd.DataFrame([full_input])
+        threshold = float(np.asarray(threshold_utils.threshold_for(rule, sample_df)).ravel()[0])
+        prediction = -1 if score < threshold else 1
 
         st.markdown("---")
         st.markdown("## Detection Results")
@@ -123,11 +129,21 @@ if input_method == "Manual Input (Top 10 Features)":
 
         with col2:
             st.metric("Anomaly Score", f"{score:.6f}")
-            st.caption("Lower score = more anomalous")
+            st.caption(f"Lower = more anomalous · threshold {threshold:.4f}")
 
         with col3:
-            confidence = abs(score) / abs(config.ANOMALY_THRESHOLD)
+            confidence = abs(score) / abs(threshold) if threshold else 0.0
             st.metric("Confidence", f"{min(confidence * 100, 100):.1f}%")
+
+        if rule['mode'] == 'conditional':
+            cond_value = full_input.get(rule['condition_column'])
+            if cond_value is not None and threshold_utils.is_extrapolated(rule, cond_value)[0]:
+                lo, hi = rule['trained_range']
+                st.warning(
+                    f"{rule['condition_column']} = {cond_value:.1f} is outside the "
+                    f"calibrated range ({lo:.0f}-{hi:.0f}). The threshold is clamped to "
+                    "the nearest calibrated operating point, so this reading may reflect "
+                    "an unfamiliar operating condition rather than a fault.")
 
         if prediction == -1:
             st.markdown("---")
