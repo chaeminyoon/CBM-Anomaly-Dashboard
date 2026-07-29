@@ -75,7 +75,12 @@ mean / std / RMS / peak-to-peak / kurtosis / skewness 로 요약한 특징입니
 
 위의 규칙("학습 점수의 95% 분위수")은 명목 오경보율 5%를 **평균적으로만** 지킵니다.
 축 진동은 RPM²에 비례하므로 건전한 축이라도 스로틀 설정에 따라 점수가 달라집니다.
-건전한 평가 구간을 RPM 4분위로 나누면 평균이 감추고 있던 것이 드러납니다:
+건전한 평가 구간을 RPM 4분위로 나누면 평균이 감추고 있던 것이 드러납니다.
+
+이 검토는 한 가지 원칙을 따랐습니다: **고치기 전에 문제부터 측정**하고, 모든 후보를
+대표 지표(F1)만으로는 통과할 수 없는 **두 관문**에 통과시킬 것.
+
+![임계값 규칙 선정 과정](docs/analysis/threshold_method.png)
 
 | 임계값 규칙 | PR-AUC | F1 | RPM 4분위별 오경보율 (저 → 고) | 편차 |
 |---|---|---|---|---|
@@ -135,6 +140,7 @@ RPM이 입력 특징이라 운전점까지 재구성하며 **스스로 조건화
 | `evaluation/synthetic_data_generator.py` | 물리 기반 축계 진동 시뮬레이터 (정상 + 결함 4종, 라벨 포함) |
 | `evaluation/synthetic_fault_eval.py` | 라벨 기반 벤치마크: 모델별 PR-AUC / P / R / F1, 결함별 recall |
 | `evaluation/dynamic_threshold_eval.py` | 정적 vs 조건부/POT/롤링 임계값 비교, 알람 예산 매칭 검증 |
+| `evaluation/threshold_method_figure.py` | 임계값 규칙 선정 과정을 담은 방법론 그림 생성 |
 | `app.py`, `pages/` | Streamlit 대시보드: 실시간 탐지, 배치 분석, 통계/트렌드, 설정 |
 | `utils/model_utils.py` | 모델 로딩(최신 MLflow 런 자동 해석), 예측, 원인 귀속 |
 | `utils/threshold_utils.py` | 임계값 규칙: 정적 분위수, RPM 조건부, POT/EVT 꼬리 적합 |

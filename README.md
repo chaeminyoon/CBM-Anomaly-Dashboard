@@ -83,7 +83,12 @@ Run `python evaluation/synthetic_fault_eval.py` to reproduce:
 The rule above ("95th percentile of training scores") delivers its nominal 5%
 false-alarm rate *on average*. But shaft vibration scales with RPM², so a healthy
 shaft scores differently at different throttle settings. Splitting the healthy test
-windows by RPM quartile exposes what the average hides:
+windows by RPM quartile exposes what the average hides.
+
+The study followed one discipline: measure the problem before proposing a fix, then
+make every candidate rule survive two guards that a headline F1 passes on its own.
+
+![How the threshold rule was chosen](docs/analysis/threshold_method.png)
 
 | Threshold rule | PR-AUC | F1 | False-alarm rate by RPM quartile (low → high) | Spread |
 |---|---|---|---|---|
@@ -148,6 +153,7 @@ Reproduce with `python evaluation/dynamic_threshold_eval.py`. The dashboard's ru
 | `evaluation/synthetic_data_generator.py` | Physics-informed shaft-vibration simulator (healthy + 4 fault types, labeled) |
 | `evaluation/synthetic_fault_eval.py` | Labeled benchmark: PR-AUC / P / R / F1 per model, per-fault recall |
 | `evaluation/dynamic_threshold_eval.py` | Static vs conditional / POT / rolling thresholds, matched-alarm-budget comparison |
+| `evaluation/threshold_method_figure.py` | Renders the method figure for how that threshold rule was chosen |
 | `app.py`, `pages/` | Streamlit dashboard: real-time detection, batch analysis, statistics/trends, settings |
 | `utils/model_utils.py` | Model loading (latest MLflow run auto-resolved), prediction, cause attribution |
 | `utils/threshold_utils.py` | Threshold rules: static quantile, RPM-conditional, POT/EVT tail fit |
