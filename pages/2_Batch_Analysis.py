@@ -17,7 +17,8 @@ if sys.platform == 'win32':
 import config
 from utils.model_utils import (
     load_model, load_training_data, prepare_scaler,
-    get_feature_importance, calculate_statistics, analyze_anomaly_causes
+    get_feature_importance, calculate_statistics, analyze_anomaly_causes,
+    get_threshold_rule, flag_anomalies
 )
 
 st.set_page_config(
@@ -150,14 +151,16 @@ if uploaded_file is not None or use_training_data:
             else:
                 analysis_df = batch_df.copy()
 
-            # Predict
-            X_batch = scaler.transform(analysis_df[feature_cols])
-            predictions = model.predict(X_batch)
-            anomaly_scores = model.score_samples(X_batch)
+            # Predict against the calibrated threshold rule (config.THRESHOLD_MODE),
+            # so batch results agree with the live dashboard.
+            rule = get_threshold_rule(model, scaler, feature_cols, df)
+            predictions, anomaly_scores, thresholds = flag_anomalies(
+                model, scaler, feature_cols, analysis_df, rule)
 
             # Add results to dataframe
             analysis_df['prediction'] = predictions
             analysis_df['anomaly_score'] = anomaly_scores
+            analysis_df['threshold'] = thresholds
             analysis_df['is_anomaly'] = predictions == -1
 
             # Calculate statistics

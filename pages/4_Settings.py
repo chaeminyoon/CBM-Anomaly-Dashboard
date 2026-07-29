@@ -66,13 +66,28 @@ with tab1:
     with col1:
         st.markdown("### Detection Parameters")
 
+        st.markdown(f"**Threshold rule:** `{config.THRESHOLD_MODE}` "
+                    f"(target false-alarm rate {config.FALSE_ALARM_RATE:.0%})")
+        if config.THRESHOLD_MODE == 'conditional':
+            st.caption(
+                f"The cutoff is calibrated separately per operating point "
+                f"(`{config.CONDITION_COLUMN}`). A healthy shaft scores differently at "
+                "different RPM, so one global cutoff hits its nominal false-alarm rate "
+                "only on average — measured at 0.0–27.8% across RPM quartiles. "
+                "Change `THRESHOLD_MODE` in `config.py` to `static` or `pot`; "
+                "reproduce the comparison with `evaluation/dynamic_threshold_eval.py`.")
+        else:
+            st.caption("Set `THRESHOLD_MODE = \"conditional\"` in `config.py` to calibrate "
+                       "the cutoff per operating point instead of globally.")
+
         anomaly_threshold = st.number_input(
-            "Anomaly Score Threshold",
+            "Static fallback threshold",
             min_value=-1.0,
             max_value=0.0,
             value=st.session_state.settings['anomaly_threshold'],
             step=0.01,
-            help="Samples with scores below this threshold are flagged as anomalies"
+            help="Used when the threshold rule is 'static', or when conditional "
+                 "calibration is unavailable (e.g. the condition column is missing)"
         )
 
         contamination_rate = st.slider(

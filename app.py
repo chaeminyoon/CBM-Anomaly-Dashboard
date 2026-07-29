@@ -20,8 +20,10 @@ import config
 from utils.model_utils import (
     resolve_run_id,
     load_model, load_training_data, prepare_scaler,
-    get_feature_importance, calculate_statistics
+    get_feature_importance, calculate_statistics,
+    get_threshold_rule, flag_anomalies
 )
+from utils import threshold_utils
 
 # Page configuration
 st.set_page_config(
@@ -87,9 +89,11 @@ with st.spinner("Loading model and data..."):
 
     scaler = prepare_scaler(df, feature_cols)
 
-    X = scaler.transform(df[feature_cols])
-    predictions = model.predict(X)
-    anomaly_scores = model.score_samples(X)
+    # Alarms follow the calibrated threshold rule (see config.THRESHOLD_MODE), so
+    # the flagged points and the threshold drawn on the charts always agree.
+    threshold_rule = get_threshold_rule(model, scaler, feature_cols, df)
+    predictions, anomaly_scores, thresholds = flag_anomalies(
+        model, scaler, feature_cols, df, threshold_rule)
 
     stats = calculate_statistics(df, predictions, anomaly_scores)
 
@@ -131,10 +135,17 @@ with row1_left:
     fig.add_trace(go.Histogram(
         x=anomaly_scores[predictions == -1], name='Anomaly',
         marker_color=ANOMALY_COLOR, opacity=0.8, nbinsx=50))
-    fig.add_vline(x=config.ANOMALY_THRESHOLD, line_dash='dash', line_color=ANOMALY_COLOR,
-                  line_width=1.5)
+    # A conditional threshold is a band, not a line: show its median and range.
+    thr_lo, thr_hi = float(thresholds.min()), float(thresholds.max())
+    if thr_hi - thr_lo > 1e-9:
+        fig.add_vrect(x0=thr_lo, x1=thr_hi, fillcolor=ANOMALY_COLOR, opacity=0.12,
+                      line_width=0)
+    fig.add_vline(x=float(np.median(thresholds)), line_dash='dash',
+                  line_color=ANOMALY_COLOR, line_width=1.5)
+    thr_label = ('alert threshold' if thr_hi - thr_lo <= 1e-9
+                 else 'alert threshold, shaded = range across operating points')
     fig.update_layout(
-        title=dict(text='Anomaly Score Distribution (dashed: alert threshold)', font_size=13),
+        title=dict(text=f'Anomaly Score Distribution (dashed: {thr_label})', font_size=13),
         barmode='overlay', height=300, template='plotly_white', margin=CHART_MARGIN,
         xaxis_title=None, yaxis_title='windows',
         legend=dict(orientation='h', yanchor='bottom', y=1.0, xanchor='right', x=1, font_size=10))
@@ -165,8 +176,14 @@ with row2_left:
     fig.add_trace(go.Scattergl(
         x=idx[~normal_mask], y=anomaly_scores[~normal_mask], mode='markers',
         name='Anomaly', marker=dict(color=ANOMALY_COLOR, size=5, opacity=0.85)))
-    fig.add_hline(y=config.ANOMALY_THRESHOLD, line_dash='dash', line_color=ANOMALY_COLOR,
-                  line_width=1.5)
+    if float(thresholds.max() - thresholds.min()) > 1e-9:
+        # The threshold tracks the operating point — draw it as its own trace.
+        fig.add_trace(go.Scattergl(
+            x=idx, y=thresholds, mode='lines', name='threshold',
+            line=dict(color=ANOMALY_COLOR, width=1.5, dash='dash')))
+    else:
+        fig.add_hline(y=float(thresholds[0]), line_dash='dash',
+                      line_color=ANOMALY_COLOR, line_width=1.5)
     fig.update_layout(
         title=dict(text='Anomaly Score Timeline', font_size=13),
         height=300, template='plotly_white', margin=CHART_MARGIN,
@@ -196,9 +213,10 @@ st.markdown("## System Information")
 info_col1, info_col2 = st.columns(2)
 with info_col1:
     st.dataframe(pd.DataFrame({
-        'Property': ['Model', 'MLflow run', 'Contamination', 'Score threshold', 'Features'],
+        'Property': ['Model', 'MLflow run', 'Contamination', 'Threshold rule', 'Features'],
         'Value': ['Isolation Forest', (run_id or '-')[:16],
-                  f"{config.CONTAMINATION_RATE:.0%}", str(config.ANOMALY_THRESHOLD),
+                  f"{config.CONTAMINATION_RATE:.0%}",
+                  threshold_utils.describe(threshold_rule),
                   str(len(feature_cols))],
     }), hide_index=True, use_container_width=True)
 with info_col2:

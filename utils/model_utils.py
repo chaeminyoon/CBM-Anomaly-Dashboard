@@ -67,6 +67,37 @@ def prepare_scaler(df, feature_cols):
     scaler.fit(df[feature_cols])
     return scaler
 
+@st.cache_resource
+def get_threshold_rule(_model, _scaler, feature_cols, _df):
+    """Calibrate the configured threshold rule on the healthy training data.
+
+    Underscored args are excluded from Streamlit's cache key (unhashable);
+    feature_cols keys the cache, which is enough since the rule is recomputed
+    whenever the model or data resource is reloaded.
+    """
+    from utils import threshold_utils
+    return threshold_utils.fit_threshold_rule(_model, _scaler, feature_cols, _df)
+
+def flag_anomalies(model, scaler, feature_cols, df, rule) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Score a dataframe and flag anomalies against the calibrated threshold.
+
+    Unlike ``model.predict``, which uses the contamination rate baked in at
+    training time, this applies the configured threshold rule -- so the alarms
+    shown always match the threshold drawn on the charts.
+
+    Returns:
+        predictions: 1 (normal) / -1 (anomaly)
+        scores: anomaly scores (lower = more anomalous)
+        thresholds: threshold applied to each row (array, possibly constant)
+    """
+    from utils import threshold_utils
+    scores = model.score_samples(scaler.transform(df[feature_cols]))
+    thresholds = np.broadcast_to(
+        np.asarray(threshold_utils.threshold_for(rule, df), dtype=float), scores.shape
+    ).copy()
+    predictions = np.where(scores < thresholds, -1, 1)
+    return predictions, scores, thresholds
+
 def predict_anomaly(model, scaler, feature_cols, data: Union[pd.DataFrame, np.ndarray]) -> Tuple[int, float]:
     """
     Predict anomaly for new data
