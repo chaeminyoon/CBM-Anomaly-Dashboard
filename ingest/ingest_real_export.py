@@ -65,6 +65,18 @@ defaults here:
   computed from the valid samples only and `tach_floor_frac` is carried as a
   data-quality column.
 
+* **One session was recorded with the vibration channel effectively dead.** On
+  2020-11-10 the tachometer reads a normal 5.815 rev/s, but the vibration
+  signal spans only ~26 distinct values in a second and its standard deviation
+  is 3.2 quantisation steps, against 160-184 steps and ~900-990 values in the
+  usable sessions. The quantisation step itself is identical across sessions
+  (~3.15e-4), so this is not a units or export-scaling difference — the stored
+  signal really is that small, and it is Gaussian (kurtosis -0.07, crest 4.21)
+  where a running machine is impulsive (kurtosis 3-11, crest 7-10). Each frame
+  therefore carries `usable`, gated on quantisation headroom, so a
+  badly-configured or disconnected sensor is excluded from baselines by
+  measurement rather than by hand.
+
 Amplitude units remain unknown: the dataset definition states none. Spectral
 features are in Hz; vibration magnitudes are in whatever unit the export uses.
 
@@ -98,6 +110,10 @@ REC_RE = re.compile(
 CHUNK = 64 << 20
 OVERLAP = 8192
 FS_HZ = 8192.0          # verified by counting records sharing one timestamp
+# Minimum signal standard deviation, in quantisation steps, for a frame to be
+# worth analysing. The dead-channel session sits at 3.2 and the usable sessions
+# at 160-184, so this sits far from both.
+MIN_HEADROOM_LSB = 10.0
 # Below this the tachometer is reporting its fault floor (~0.33), not a slow
 # shaft: the speed histogram has an empty gap between 0.5 and 5.0.
 TACH_FAULT_MAX = 3.0
@@ -151,6 +167,9 @@ def block_features(ts, rpm, chans, channels_identical, fs=FS_HZ):
     row['state'] = 'stopped' if floor_frac > 0.5 else 'cruise'
     row['shaft_hz'] = float(rpm[valid].mean()) if valid.any() else float('nan')
     row['shaft_hz_std'] = float(rpm[valid].std()) if valid.sum() > 1 else float('nan')
+    headroom = row.get(f'{use[0]}_std_over_lsb', float('nan'))
+    row['std_over_lsb'] = headroom
+    row['usable'] = bool(headroom == headroom and headroom >= MIN_HEADROOM_LSB)
     # When the delivered channels are byte-identical there is one real signal;
     # featurising all four would just add perfectly collinear columns, which
     # hurts both Isolation Forest splits and autoencoder reconstruction.
@@ -163,6 +182,15 @@ def block_features(ts, rpm, chans, channels_identical, fs=FS_HZ):
         row[f'{name}_rms'] = float(np.sqrt((x ** 2).mean()))
         row[f'{name}_p2p'] = float(x.max() - x.min())
         row[f'{name}_abs_max'] = float(np.abs(x).max())
+        # Quantisation headroom: how many ADC steps the signal actually spans.
+        # A properly-scaled channel spans hundreds; a dead or badly-gained one
+        # spans a handful and cannot support any diagnostic.
+        u = np.unique(x)
+        gaps = np.diff(u)
+        lsb = float(gaps[gaps > 0].min()) if gaps.size and (gaps > 0).any() else float('nan')
+        row[f'{name}_n_distinct'] = int(len(u))
+        row[f'{name}_lsb'] = lsb
+        row[f'{name}_std_over_lsb'] = float(sd / lsb) if lsb and lsb > 0 else float('nan')
         if sd > 0:
             z = (x - m) / sd
             row[f'{name}_kurtosis'] = float((z ** 4).mean() - 3.0)
@@ -285,17 +313,22 @@ def main():
           + f"   |  tachometer floor per second: median "
             f"{df.tach_floor_frac.median():.2%}, "
             f"seconds with any {float((df.tach_floor_frac > 0).mean()):.1%}")
+    print(f"usable frames: {int(df.usable.sum()):,} of {len(df):,} "
+          f"({df.usable.mean():.1%}) — gate: signal std >= "
+          f"{MIN_HEADROOM_LSB:.0f} quantisation steps")
     print(f"sessions: {df['session'].nunique()}   fs: {args.fs:,.0f} Hz   "
           f"frame: 1 s ({args.fs/8192:.2f} Hz resolution)")
-    print(f"\n{'session':<12}{'seconds':>9}{'cruise':>8}{'stopped':>9}"
+    print(f"\n{'session':<12}{'seconds':>9}{'usable':>8}{'std/LSB':>9}{'distinct':>9}"
           f"{'floor %':>9}{'shaft Hz':>10}{'vib std':>10}{'vib |max|':>11}{'dom Hz':>9}")
     ch = CHANNELS[0]
     summary = {}
     for s, g in df.groupby('session'):
         std = g[f'{ch}_std'].median()
         amax = g[f'{ch}_abs_max'].max()
-        cru = g[g.state == 'cruise']
         summary[s] = dict(seconds=len(g), samples_per_second_median=fs_est.get(s),
+                          usable=int(g.usable.sum()),
+                          std_over_lsb_median=float(g.std_over_lsb.median()),
+                          n_distinct_median=float(g[f'{ch}_n_distinct'].median()),
                           cruise=int((g.state == 'cruise').sum()),
                           stopped=int((g.state == 'stopped').sum()),
                           tach_floor_frac_median=float(g.tach_floor_frac.median()),
@@ -303,8 +336,9 @@ def main():
                           vib_std_median=float(std), vib_abs_max=float(amax),
                           dominant_freq_median_hz=float(g[f'{ch}_dominant_freq'].median()),
                           channels_identical_all=bool(g.channels_identical.all()))
-        print(f"{s:<12}{len(g):>9,}{(g.state=='cruise').sum():>8,}"
-              f"{(g.state=='stopped').sum():>9,}{g.tach_floor_frac.median():>8.2%}"
+        print(f"{s:<12}{len(g):>9,}{int(g.usable.sum()):>8,}"
+              f"{g.std_over_lsb.median():>9.1f}{g[f'{ch}_n_distinct'].median():>9.0f}"
+              f"{g.tach_floor_frac.median():>8.2%}"
               f"{g.shaft_hz.median():>10.3f}{std:>10.5f}{amax:>11.4f}"
               f"{g[f'{ch}_dominant_freq'].median():>9.1f}")
 
@@ -327,8 +361,22 @@ def main():
                                       'floor, not a measured speed; seconds are '
                                       'labelled cruise / non_cruise / mixed and kept',
                            amplitude_units='unknown — the dataset definition states none',
+                           usable_gate=f'signal std >= {MIN_HEADROOM_LSB} quantisation steps',
                            scaling='none — raw units preserved')),
                   f, indent=2, default=float)
+    ok = df[df.usable]
+    if ok['session'].nunique() > 1:
+        per = ok.groupby('session')[f'{ch}_std'].median().sort_values()
+        print(f"\nbetween-session drift, usable frames only "
+              f"({ok['session'].nunique()} sessions):")
+        for sess, v in per.items():
+            print(f"  {sess}  vib std median {v:.5f}")
+        print(f"  spread {per.max()/per.min():.2f}x "
+              f"({per.min():.5f} -> {per.max():.5f})")
+        excl = df[~df.usable]['session'].unique().tolist()
+        if excl:
+            print(f"  excluded as unusable: {', '.join(map(str, excl))}")
+
     print(f"\nwrote {df['session'].nunique()} parquet files to {args.out_dir}")
     print(f"wrote {meta}")
     print('INGEST_OK')
