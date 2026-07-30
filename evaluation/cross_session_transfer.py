@@ -52,8 +52,11 @@ if ROOT not in sys.path:
 from evaluation.real_data_detection import (  # noqa: E402
     CH, EVENT_SESSION, EVENT_START, EVENT_END, GROUPS, SEED,
     load_blocks, mark_event)
+from utils import baseline as bl  # noqa: E402
 
 WARMUP_MIN = 20
+INDICATOR = f'{CH}_rms'     # the quantity whose stability defines the baseline
+BASELINE_REPORTS = {}
 
 
 def normalise(d, cols, mode, warmup_min=WARMUP_MIN):
@@ -73,6 +76,19 @@ def normalise(d, cols, mode, warmup_min=WARMUP_MIN):
             ref = g[g['block_start'] < t0 + pd.Timedelta(minutes=warmup_min)]
             if len(ref) < 50:
                 ref = g.head(50)
+        elif mode == 'session-stable':
+            gg = g.sort_values('block_start').reset_index(drop=True)
+            length = warmup_min * 60          # frames are 1 s
+            res = bl.find_stable_window(gg, INDICATOR, length=length,
+                                        horizon=min(len(gg), length * 6))
+            w = res['window']
+            BASELINE_REPORTS[sess] = dict(
+                found=res['found'], attempts=res['attempts'],
+                start_frame=(w or {}).get('start'), reason=(w or {}).get('reason'),
+                location_dev_iqr=(w or {}).get('location_dev_iqr'),
+                scale_ratio=(w or {}).get('scale_ratio'),
+                excursion_frac=(w or {}).get('excursion_frac'))
+            ref = gg.iloc[w['start']:w['end']] if w else gg.head(length)
         else:
             raise ValueError(mode)
         med = ref[cols].median()
@@ -121,7 +137,7 @@ def main():
     results = {}
     print(f"{'normalisation':<17}{'features':<16}{'detect':>9}{'false alarm':>13}"
           f"{'prec@k':>9}{'lift':>7}")
-    for mode in ('raw', 'session-robust', 'session-warmup'):
+    for mode in ('raw', 'session-robust', 'session-warmup', 'session-stable'):
         for gname, cols in GROUPS.items():
             cols = [c for c in cols if c in d.columns]
             if not cols:
@@ -152,11 +168,24 @@ def main():
               "is what makes the model transfer.")
     rw = results.get('session-warmup|all')
     rr = results.get('session-robust|all')
+    rs = results.get('session-stable|all')
     if rw and rr:
-        gap = rw['false_alarm'] - rr['false_alarm']
-        print(f"  warm-up vs whole-session baseline: false alarm differs by "
-              f"{gap:+.1%} — the price of only seeing the first "
-              f"{args.warmup_min} minutes, which is what an online monitor has.")
+        print(f"  online cost of not seeing the whole voyage: warm-up "
+              f"{rw['false_alarm']:.1%} vs whole-session {rr['false_alarm']:.1%} "
+              f"false alarm.")
+    if rw and rs:
+        print(f"  requiring the baseline window to pass stability tests moves "
+              f"that to {rs['false_alarm']:.1%} (detect {rs['detect']:.1%}) — "
+              f"same online constraint, baseline chosen rather than assumed.")
+    if BASELINE_REPORTS:
+        print("\n  baseline windows chosen (session-stable):")
+        for sess, r in sorted(BASELINE_REPORTS.items()):
+            where = ('none passed; fell back' if not r['found']
+                     else f"frame {r['start_frame']}")
+            print(f"    {sess}  {where}  ({r['reason']}, "
+                  f"location {r['location_dev_iqr']:.2f} IQR, "
+                  f"scale {r['scale_ratio']:.2f}x, "
+                  f"excursions {r['excursion_frac']:.2%})")
     inv = results.get('session-robust|shape')
     raw_inv = results.get('raw|shape')
     if inv and raw_inv:
