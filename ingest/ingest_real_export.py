@@ -167,9 +167,6 @@ def block_features(ts, rpm, chans, channels_identical, fs=FS_HZ):
     row['state'] = 'stopped' if floor_frac > 0.5 else 'cruise'
     row['shaft_hz'] = float(rpm[valid].mean()) if valid.any() else float('nan')
     row['shaft_hz_std'] = float(rpm[valid].std()) if valid.sum() > 1 else float('nan')
-    headroom = row.get(f'{use[0]}_std_over_lsb', float('nan'))
-    row['std_over_lsb'] = headroom
-    row['usable'] = bool(headroom == headroom and headroom >= MIN_HEADROOM_LSB)
     # When the delivered channels are byte-identical there is one real signal;
     # featurising all four would just add perfectly collinear columns, which
     # hurts both Isolation Forest splits and autoencoder reconstruction.
@@ -199,6 +196,11 @@ def block_features(ts, rpm, chans, channels_identical, fs=FS_HZ):
         else:
             row[f'{name}_kurtosis'] = row[f'{name}_skewness'] = row[f'{name}_crest'] = 0.0
         row.update(spectral_features(x, name, fs))
+
+    # Quality gate, evaluated once the primary channel's features exist.
+    headroom = row.get(f'{use[0]}_std_over_lsb', float('nan'))
+    row['std_over_lsb'] = headroom
+    row['usable'] = bool(headroom == headroom and headroom >= MIN_HEADROOM_LSB)
     return row
 
 
