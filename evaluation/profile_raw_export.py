@@ -53,6 +53,11 @@ REC_RE = re.compile(
 RPM_LO, RPM_HI, RPM_BINS = 0.0, 12.0, 1200
 VIB_LO, VIB_HI, VIB_BINS = -6.0, 6.0, 2400
 DECIMATE = 5000          # keep every Nth record for the plotting series
+# Shaft speed is bimodal on this vessel (cruise ~5.8, idle ~0.1), so vibration
+# statistics are also accumulated per regime: a between-session difference that
+# survives inside cruise is baseline drift, whereas one that only shows up in
+# the pooled numbers is start/stop transients leaking in.
+CRUISE_MIN = 3.0
 CHUNK = 64 << 20         # 64 MiB read granularity
 OVERLAP = 4096           # bytes re-read past a range end so edge records survive
 
@@ -62,11 +67,14 @@ def _blank():
                 vib_hist=np.zeros(VIB_BINS, np.int64),
                 rpm_min=np.inf, rpm_max=-np.inf, rpm_sum=0.0, rpm_sq=0.0,
                 vib_min=np.inf, vib_max=-np.inf, vib_sum=0.0, vib_sq=0.0,
+                cr_n=0, cr_sum=0.0, cr_sq=0.0, cr_max=-np.inf,
+                id_n=0, id_sum=0.0, id_sq=0.0, id_max=-np.inf,
                 t_min=None, t_max=None)
 
 
 def _merge(a, b):
-    for k in ('n', 'ident', 'rpm_sum', 'rpm_sq', 'vib_sum', 'vib_sq'):
+    for k in ('n', 'ident', 'rpm_sum', 'rpm_sq', 'vib_sum', 'vib_sq',
+              'cr_n', 'cr_sum', 'cr_sq', 'id_n', 'id_sum', 'id_sq'):
         a[k] += b[k]
     a['rpm_hist'] += b['rpm_hist']
     a['vib_hist'] += b['vib_hist']
@@ -74,6 +82,8 @@ def _merge(a, b):
     a['rpm_max'] = max(a['rpm_max'], b['rpm_max'])
     a['vib_min'] = min(a['vib_min'], b['vib_min'])
     a['vib_max'] = max(a['vib_max'], b['vib_max'])
+    a['cr_max'] = max(a['cr_max'], b['cr_max'])
+    a['id_max'] = max(a['id_max'], b['id_max'])
     for k, better in (('t_min', min), ('t_max', max)):
         if b[k] is not None:
             a[k] = b[k] if a[k] is None else better(a[k], b[k])
@@ -125,6 +135,12 @@ def scan_range(args):
                 d['vib_min'] = min(d['vib_min'], vib); d['vib_max'] = max(d['vib_max'], vib)
                 d['rpm_sum'] += rpm; d['rpm_sq'] += rpm * rpm
                 d['vib_sum'] += vib; d['vib_sq'] += vib * vib
+                if rpm > CRUISE_MIN:
+                    d['cr_n'] += 1; d['cr_sum'] += vib; d['cr_sq'] += vib * vib
+                    d['cr_max'] = max(d['cr_max'], abs(vib))
+                else:
+                    d['id_n'] += 1; d['id_sum'] += vib; d['id_sq'] += vib * vib
+                    d['id_max'] = max(d['id_max'], abs(vib))
                 ts = dtm.decode('ascii', 'replace')[:19]
                 d['t_min'] = ts if d['t_min'] is None else min(d['t_min'], ts)
                 d['t_max'] = ts if d['t_max'] is None else max(d['t_max'], ts)
@@ -178,9 +194,9 @@ def main():
 
     total = sum(d['n'] for d in merged.values())
     print(f"\nrecords: {total:,}  sessions(dates): {len(merged)}")
-    print(f"\n{'date':<12}{'records':>14}{'identical4ch':>13}"
-          f"{'rpm min':>9}{'rpm p5':>8}{'rpm p50':>8}{'rpm p95':>8}{'rpm max':>9}"
-          f"{'vib std':>10}{'vib |max|':>10}")
+    print(f"\n{'date':<12}{'records':>14}{'id4ch':>7}"
+          f"{'rpm p5':>8}{'rpm p50':>8}{'idle %':>8}"
+          f"{'CRUISE std':>11}{'CRUISE |max|':>13}{'IDLE std':>10}{'IDLE |max|':>11}")
     report = {}
     for date in sorted(merged):
         d = merged[date]
@@ -189,7 +205,11 @@ def main():
         rmean = d['rpm_sum'] / n
         vmean = d['vib_sum'] / n
         vstd = max(0.0, d['vib_sq'] / n - vmean ** 2) ** 0.5
+        cr_std = (max(0.0, d['cr_sq']/d['cr_n'] - (d['cr_sum']/d['cr_n'])**2)**0.5) if d['cr_n'] else float('nan')
+        id_std = (max(0.0, d['id_sq']/d['id_n'] - (d['id_sum']/d['id_n'])**2)**0.5) if d['id_n'] else float('nan')
         report[date] = dict(
+            cruise=dict(n=d['cr_n'], std=cr_std, abs_max=d['cr_max'] if d['cr_n'] else None),
+            idle=dict(n=d['id_n'], std=id_std, abs_max=d['id_max'] if d['id_n'] else None),
             records=n, identical_4ch=d['ident'] / n,
             t_min=d['t_min'], t_max=d['t_max'],
             rpm=dict(min=d['rpm_min'], max=d['rpm_max'], mean=rmean,
@@ -197,9 +217,10 @@ def main():
                      std=max(0.0, d['rpm_sq'] / n - rmean ** 2) ** 0.5),
             vib=dict(min=d['vib_min'], max=d['vib_max'], mean=vmean, std=vstd),
         )
-        print(f"{date:<12}{n:>14,}{d['ident']/n:>12.1%}"
-              f"{d['rpm_min']:>9.3f}{rp[0]:>8.3f}{rp[1]:>8.3f}{rp[2]:>8.3f}{d['rpm_max']:>9.3f}"
-              f"{vstd:>10.5f}{max(abs(d['vib_min']), abs(d['vib_max'])):>10.4f}")
+        print(f"{date:<12}{n:>14,}{d['ident']/n:>6.1%}"
+              f"{rp[0]:>8.3f}{rp[1]:>8.3f}{d['id_n']/n:>7.2%}"
+              f"{cr_std:>11.5f}{(d['cr_max'] if d['cr_n'] else float('nan')):>13.4f}"
+              f"{id_std:>10.5f}{(d['id_max'] if d['id_n'] else float('nan')):>11.4f}")
 
     out = os.path.join(args.out_dir, 'raw_export_profile.json')
     with open(out, 'w') as f:
