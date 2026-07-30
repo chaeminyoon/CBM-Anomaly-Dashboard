@@ -23,10 +23,17 @@ not survive contact with the full export:
 
 Design here
 -----------
-* **Framing, not rolling.** The signal is cut into non-overlapping blocks of
-  `--block` samples (default 8192 = exactly 1 s, see below). Each block yields
-  one row of time-domain and frequency-domain features — the standard framing
-  for vibration diagnostics.
+* **Framed on the export's own second boundaries.** Each frame is one
+  timestamp's worth of samples (8192 of them), not a fixed count of consecutive
+  records. Cutting by record position instead looked equivalent but is not: a
+  second's records are not laid out where a fixed stride expects them, so
+  fixed-stride frames straddled second boundaries and an FFT over them would
+  mix discontinuous signal. Grouping by timestamp makes every frame contiguous
+  in time by construction.
+* **Sample order within a second is preserved** — verified by comparing a
+  frame's spectrum against shuffled copies of itself: peak-to-background is
+  15.3 against 3.6 when shuffled, and the centroid sits at 1836 Hz against
+  ~2050 Hz (white noise). Frequency features are therefore meaningful.
 * **Session-scoped.** Blocks that straddle a date boundary are dropped rather
   than averaged across sessions, and output is written per session.
 * **Raw units preserved.** No scaling, no normalisation.
@@ -45,14 +52,17 @@ defaults here:
   1-second grouping and gives 1 Hz resolution, which matters because the shaft
   turns at only ~5.87 rev/s, so 1x/2x/3x harmonics sit at 5.9/11.7/17.6 Hz and
   would be unresolvable in a shorter frame.
-* **The tachometer drops out; the vessel never slowed down.** ~2.7% of records
-  report ~0.33 instead of ~5.87, in clusters of whole seconds. The shaft-speed
-  histogram is strictly bimodal with an empty gap between them (1 sample in
-  52,816 falls in 0.5..5.0), and a real deceleration from 5.87 has to pass
-  through that range. So these are a sensor fault value, not an operating
-  regime, and blocks containing them are dropped rather than featurised —
-  otherwise they poison the healthy baseline and become a permanent ~2.7%
-  false-alarm floor.
+* **The tachometer cannot resolve low speed, but the machine really does
+  stop.** ~2.7% of records read ~0.33 instead of ~5.87, and the shaft-speed
+  histogram is strictly bimodal with an empty gap (1 sample in 52,816 falls
+  between 0.5 and 5.0) — a real deceleration would sweep through it, so the
+  low number is a floor the sensor reports rather than a measured speed. But
+  the vibration in those seconds is not corrupt: it is a clean signal at 2.7x
+  smaller amplitude (std 0.00104 against 0.00275), which is what a stopped or
+  barely-turning shaft looks like. So these are a genuine second machine
+  state, not a fault to discard. They are labelled `non_cruise` and kept, with
+  the tachometer *magnitude* treated as uninformative there; calibration and
+  scoring should use one state at a time.
 
 Amplitude units remain unknown: the dataset definition states none. Spectral
 features are in Hz; vibration magnitudes are in whatever unit the export uses.
@@ -129,9 +139,16 @@ def block_features(ts, rpm, chans, channels_identical, fs=FS_HZ):
         f'{RPM_COL}_std': float(rpm.std()),
         f'{RPM_COL}_min': float(rpm.min()),
         f'{RPM_COL}_max': float(rpm.max()),
-        'shaft_hz': float(rpm.mean()),        # tachometer reads rev/s
         'channels_identical': channels_identical,
     }
+    # The tachometer floor (~0.33) marks a stopped/barely-turning shaft but does
+    # not measure it, so report the state and the fraction, and only report a
+    # shaft rate when the second is entirely at speed.
+    fault_frac = float((rpm < TACH_FAULT_MAX).mean())
+    row['tach_fault_frac'] = fault_frac
+    row['state'] = ('cruise' if fault_frac == 0.0
+                    else 'non_cruise' if fault_frac == 1.0 else 'mixed')
+    row['shaft_hz'] = float(rpm.mean()) if fault_frac == 0.0 else float('nan')
     # When the delivered channels are byte-identical there is one real signal;
     # featurising all four would just add perfectly collinear columns, which
     # hurts both Isolation Forest splits and autoencoder reconstruction.
@@ -156,34 +173,30 @@ def block_features(ts, rpm, chans, channels_identical, fs=FS_HZ):
 
 
 def scan_range(job):
-    """Frame [start, end) into blocks; return (rows, per-date sample counters)."""
-    path, start, end, block = job
+    """Group [start, end) by timestamp second and featurise each full second.
+
+    Seconds split across a worker boundary are incomplete here and are skipped
+    (23 of ~32,000 with 24 workers) rather than featurised from partial data.
+    """
+    path, start, end, min_samples = job
     rows = []
     dropped = Counter()
-    persec = defaultdict(Counter)      # date -> Counter of timestamp -> count
-    buf_ts, buf_rpm = [], []
-    buf_ch = {c: [] for c in CHANNELS}
+    persec = Counter()                       # timestamp -> sample count
+    buf_rpm = defaultdict(list)              # timestamp -> samples
+    buf_ch = {c: defaultdict(list) for c in CHANNELS}
 
-    def flush():
-        if len(buf_rpm) < block:
-            return
-        dates = {t[:10] for t in buf_ts}
-        rpm = np.asarray(buf_rpm, dtype=np.float64)
-        if len(dates) != 1:            # never average across sessions
-            dropped['cross_session'] += 1
-        elif (rpm < TACH_FAULT_MAX).any():
-            # A tachometer fault value anywhere in the block makes the whole
-            # second untrustworthy; keeping it would poison the baseline.
-            dropped['tach_fault'] += 1
-        else:
-            chans = {c: np.asarray(buf_ch[c], dtype=np.float64) for c in CHANNELS}
+    def emit():
+        for ts, rpm_list in buf_rpm.items():
+            n = len(rpm_list)
+            if n < min_samples:
+                dropped['incomplete_second'] += 1
+                continue
+            rpm = np.asarray(rpm_list, dtype=np.float64)
+            chans = {c: np.asarray(buf_ch[c][ts], dtype=np.float64) for c in CHANNELS}
             ident = all(np.array_equal(chans[CHANNELS[0]], chans[c]) for c in CHANNELS[1:])
-            row = block_features(buf_ts, rpm, chans, bool(ident))
-            row['session'] = buf_ts[0][:10]
+            row = block_features([ts, ts], rpm, chans, bool(ident))
+            row['session'] = ts[:10]
             rows.append(row)
-        buf_ts.clear(); buf_rpm.clear()
-        for c in CHANNELS:
-            buf_ch[c].clear()
 
     with open(path, 'rb') as f:
         f.seek(start)
@@ -207,25 +220,23 @@ def scan_range(job):
                     vals = [float(v) for v in g[1:]]
                 except ValueError:
                     continue
-                buf_ts.append(ts)
-                buf_rpm.append(vals[0])
+                buf_rpm[ts].append(vals[0])
                 for c, v in zip(CHANNELS, vals[1:]):
-                    buf_ch[c].append(v)
-                persec[ts[:10]][ts] += 1
-                if len(buf_rpm) >= block:
-                    flush()
+                    buf_ch[c][ts].append(v)
+                persec[ts] += 1
             carry = data[last:] if last else data[-OVERLAP:]
             pos += len(raw)
-    return rows, {d: dict(c) for d, c in persec.items()}, dict(dropped)
+    emit()
+    return rows, dict(persec), dict(dropped)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--input', required=True)
     ap.add_argument('--out-dir', required=True)
-    ap.add_argument('--block', type=int, default=8192,
-                    help='samples per non-overlapping feature block '
-                         '(8192 = 1 s at the verified 8192 Hz rate)')
+    ap.add_argument('--min-samples', type=int, default=8000,
+                    help='minimum samples for a second to be featurised '
+                         '(full seconds carry 8192)')
     ap.add_argument('--fs', type=float, default=FS_HZ,
                     help='sampling rate in Hz for the frequency axis')
     ap.add_argument('--workers', type=int, default=max(2, (os.cpu_count() or 8) // 3))
@@ -238,16 +249,15 @@ def main():
         size = min(size, int(args.max_bytes))
     step = size // args.workers
     jobs = [(args.input, i * step, (i + 1) * step if i < args.workers - 1 else size,
-             args.block) for i in range(args.workers)]
-    print(f"framing {size/1e9:.1f} GB into {args.block}-sample blocks "
+             args.min_samples) for i in range(args.workers)]
+    print(f"framing {size/1e9:.1f} GB by timestamp second "
           f"({args.workers} workers)", flush=True)
 
-    all_rows, persec, dropped = [], defaultdict(Counter), Counter()
+    all_rows, persec, dropped = [], Counter(), Counter()
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
         for k, (rows, ps, dr) in enumerate(pool.map(scan_range, jobs), 1):
             all_rows.extend(rows)
-            for d, c in ps.items():
-                persec[d].update(c)
+            persec.update(ps)
             dropped.update(dr)
             print(f"  worker {k}/{args.workers}: +{len(rows):,} blocks", flush=True)
 
@@ -258,40 +268,50 @@ def main():
     df['block_end'] = pd.to_datetime(df['block_end'])
     df = df.sort_values(['session', 'block_start']).reset_index(drop=True)
 
-    # Sampling-rate estimate per session: median records sharing one timestamp.
-    fs_est = {d: float(np.median(list(c.values()))) for d, c in persec.items()}
+    # Observed samples per second, as a check on the 8192 Hz rate.
+    fs_obs = defaultdict(list)
+    for ts, n in persec.items():
+        fs_obs[ts[:10]].append(n)
+    fs_est = {d: float(np.median(v)) for d, v in fs_obs.items()}
 
     kept = len(df)
     tot = kept + sum(dropped.values())
-    print(f"\nblocks kept: {kept:,} of {tot:,}   dropped: "
-          f"tachometer fault {dropped.get('tach_fault', 0):,} "
-          f"({dropped.get('tach_fault', 0)/max(tot,1):.2%}), "
-          f"cross-session {dropped.get('cross_session', 0):,}")
+    print(f"\nseconds featurised: {kept:,}   skipped as incomplete "
+          f"(worker boundaries): {dropped.get('incomplete_second', 0):,}")
+    st = df['state'].value_counts().to_dict()
+    print(f"states: " + "  ".join(f"{k} {v:,}" for k, v in st.items()))
     print(f"sessions: {df['session'].nunique()}   fs: {args.fs:,.0f} Hz   "
-          f"block: {args.block} samples ({args.block/args.fs:.3f} s, "
-          f"{args.fs/args.block:.2f} Hz resolution)")
-    print(f"\n{'session':<12}{'blocks':>9}{'shaft Hz':>10}{'per-sec obs':>12}"
-          f"{'vib std':>10}{'vib |max|':>11}{'dom freq Hz':>13}")
+          f"frame: 1 s ({args.fs/8192:.2f} Hz resolution)")
+    print(f"\n{'session':<12}{'seconds':>9}{'cruise':>8}{'non_cr':>8}{'mixed':>7}"
+          f"{'shaft Hz':>10}{'vib std':>10}{'vib |max|':>11}{'dom Hz':>9}")
     ch = CHANNELS[0]
     summary = {}
     for s, g in df.groupby('session'):
         std = g[f'{ch}_std'].median()
         amax = g[f'{ch}_abs_max'].max()
-        summary[s] = dict(blocks=len(g), records_per_second_median=fs_est.get(s),
-                          shaft_hz_median=float(g.shaft_hz.median()),
-                          vib_std_median=float(std), vib_abs_max=float(amax),
-                          dominant_freq_median_hz=float(g[f'{ch}_dominant_freq'].median()),
+        cru = g[g.state == 'cruise']
+        summary[s] = dict(seconds=len(g), samples_per_second_median=fs_est.get(s),
+                          cruise=int((g.state == 'cruise').sum()),
+                          non_cruise=int((g.state == 'non_cruise').sum()),
+                          mixed=int((g.state == 'mixed').sum()),
+                          shaft_hz_median=float(cru.shaft_hz.median()) if len(cru) else None,
+                          vib_std_median_cruise=float(cru[f'{ch}_std'].median()) if len(cru) else None,
+                          vib_abs_max=float(amax),
+                          dominant_freq_median_hz=float(cru[f'{ch}_dominant_freq'].median()) if len(cru) else None,
                           channels_identical_all=bool(g.channels_identical.all()))
-        print(f"{s:<12}{len(g):>9,}{g.shaft_hz.median():>10.3f}"
-              f"{fs_est.get(s, float('nan')):>12,.0f}{std:>10.5f}{amax:>11.4f}"
-              f"{g[f'{ch}_dominant_freq'].median():>13.2f}")
+        cs = cru[f'{ch}_std'].median() if len(cru) else float('nan')
+        print(f"{s:<12}{len(g):>9,}{(g.state=='cruise').sum():>8,}"
+              f"{(g.state=='non_cruise').sum():>8,}{(g.state=='mixed').sum():>7,}"
+              f"{(cru.shaft_hz.median() if len(cru) else float('nan')):>10.3f}"
+              f"{cs:>10.5f}{amax:>11.4f}"
+              f"{(cru[f'{ch}_dominant_freq'].median() if len(cru) else float('nan')):>9.1f}")
 
     for s, g in df.groupby('session'):
         p = os.path.join(args.out_dir, f'blocks_{s}.parquet')
         g.drop(columns=['session']).to_parquet(p, compression='snappy', index=False)
     meta = os.path.join(args.out_dir, 'ingest_metadata.json')
     with open(meta, 'w') as f:
-        json.dump(dict(input=os.path.basename(args.input), block=args.block,
+        json.dump(dict(input=os.path.basename(args.input),
                        bytes_scanned=size, blocks=len(df),
                        feature_columns=[c for c in df.columns if c != 'session'],
                        sessions=summary,
@@ -301,9 +321,9 @@ def main():
                            frequency_units='Hz',
                            fs_source='verified: every record sharing one timestamp '
                                      'counted across the whole export = 8192',
-                           tachometer='blocks containing values below '
-                                      f'{TACH_FAULT_MAX} dropped as sensor fault, '
-                                      'not slow running',
+                           tachometer=f'values below {TACH_FAULT_MAX} are a sensor '
+                                      'floor, not a measured speed; seconds are '
+                                      'labelled cruise / non_cruise / mixed and kept',
                            amplitude_units='unknown — the dataset definition states none',
                            scaling='none — raw units preserved')),
                   f, indent=2, default=float)
