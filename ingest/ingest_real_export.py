@@ -24,10 +24,9 @@ not survive contact with the full export:
 Design here
 -----------
 * **Framing, not rolling.** The signal is cut into non-overlapping blocks of
-  `--block` samples (default 2048, roughly 0.8 s at the observed rate). Each
-  block yields one row of time-domain and frequency-domain features. This is
-  the standard framing for vibration diagnostics and gives the FFT enough
-  samples to resolve anything.
+  `--block` samples (default 8192 = exactly 1 s, see below). Each block yields
+  one row of time-domain and frequency-domain features — the standard framing
+  for vibration diagnostics.
 * **Session-scoped.** Blocks that straddle a date boundary are dropped rather
   than averaged across sessions, and output is written per session.
 * **Raw units preserved.** No scaling, no normalisation.
@@ -35,14 +34,28 @@ Design here
   fixed field order lets a regex reader do it in under a minute across workers.
   The only cost is one dropped block per worker boundary (~0.02%).
 
-Frequency caveat
-----------------
-The dataset definition gives no units and the timestamps carry only 1-second
-resolution, so the true sampling rate is unverified. Spectral features are
-therefore emitted in **cycles per sample** (normalised frequency), together with
-a per-session `fs_estimate_hz` derived from records-per-second. Multiply by that
-estimate to get Hz, and treat the result as provisional until the provider
-confirms the rate.
+What the export turned out to be
+--------------------------------
+Two properties were measured before fixing the framing, and both shape the
+defaults here:
+
+* **Sampling rate is 8192 Hz.** Counting every record carrying one specific
+  timestamp across the whole file returns exactly 8192 — a standard DAQ rate.
+  The default block is therefore 8192 samples: it aligns to the export's own
+  1-second grouping and gives 1 Hz resolution, which matters because the shaft
+  turns at only ~5.87 rev/s, so 1x/2x/3x harmonics sit at 5.9/11.7/17.6 Hz and
+  would be unresolvable in a shorter frame.
+* **The tachometer drops out; the vessel never slowed down.** ~2.7% of records
+  report ~0.33 instead of ~5.87, in clusters of whole seconds. The shaft-speed
+  histogram is strictly bimodal with an empty gap between them (1 sample in
+  52,816 falls in 0.5..5.0), and a real deceleration from 5.87 has to pass
+  through that range. So these are a sensor fault value, not an operating
+  regime, and blocks containing them are dropped rather than featurised —
+  otherwise they poison the healthy baseline and become a permanent ~2.7%
+  false-alarm floor.
+
+Amplitude units remain unknown: the dataset definition states none. Spectral
+features are in Hz; vibration magnitudes are in whatever unit the export uses.
 
 Usage
 -----
@@ -73,14 +86,17 @@ REC_RE = re.compile(
 
 CHUNK = 64 << 20
 OVERLAP = 8192
-CRUISE_MIN = 3.0        # shaft speed is bimodal: cruise ~5.8, idle ~0.1
+FS_HZ = 8192.0          # verified by counting records sharing one timestamp
+# Below this the tachometer is reporting its fault floor (~0.33), not a slow
+# shaft: the speed histogram has an empty gap between 0.5 and 5.0.
+TACH_FAULT_MAX = 3.0
 
 
-def spectral_features(x, prefix):
-    """Frequency-domain features in cycles/sample (see module docstring)."""
+def spectral_features(x, prefix, fs=FS_HZ):
+    """Frequency-domain features in Hz (see module docstring on the rate)."""
     n = len(x)
     mag = np.abs(np.fft.rfft(x - x.mean()))
-    freq = np.fft.rfftfreq(n, d=1.0)          # cycles per sample
+    freq = np.fft.rfftfreq(n, d=1.0 / fs)     # Hz
     mag[0] = 0.0                               # DC already removed; guard anyway
     total = mag.sum()
     out = {}
@@ -103,7 +119,7 @@ def spectral_features(x, prefix):
     return out
 
 
-def block_features(ts, rpm, chans, channels_identical):
+def block_features(ts, rpm, chans, channels_identical, fs=FS_HZ):
     """One feature row for one framed block."""
     row = {
         'block_start': ts[0],
@@ -113,8 +129,7 @@ def block_features(ts, rpm, chans, channels_identical):
         f'{RPM_COL}_std': float(rpm.std()),
         f'{RPM_COL}_min': float(rpm.min()),
         f'{RPM_COL}_max': float(rpm.max()),
-        'regime': 'cruise' if rpm.mean() > CRUISE_MIN else 'idle',
-        'rpm_transition': bool(rpm.min() <= CRUISE_MIN < rpm.max()),
+        'shaft_hz': float(rpm.mean()),        # tachometer reads rev/s
         'channels_identical': channels_identical,
     }
     # When the delivered channels are byte-identical there is one real signal;
@@ -136,7 +151,7 @@ def block_features(ts, rpm, chans, channels_identical):
             row[f'{name}_crest'] = float(np.abs(x).max() / (np.sqrt((x ** 2).mean()) + 1e-12))
         else:
             row[f'{name}_kurtosis'] = row[f'{name}_skewness'] = row[f'{name}_crest'] = 0.0
-        row.update(spectral_features(x, name))
+        row.update(spectral_features(x, name, fs))
     return row
 
 
@@ -144,6 +159,7 @@ def scan_range(job):
     """Frame [start, end) into blocks; return (rows, per-date sample counters)."""
     path, start, end, block = job
     rows = []
+    dropped = Counter()
     persec = defaultdict(Counter)      # date -> Counter of timestamp -> count
     buf_ts, buf_rpm = [], []
     buf_ch = {c: [] for c in CHANNELS}
@@ -152,8 +168,14 @@ def scan_range(job):
         if len(buf_rpm) < block:
             return
         dates = {t[:10] for t in buf_ts}
-        if len(dates) == 1:            # never average across sessions
-            rpm = np.asarray(buf_rpm, dtype=np.float64)
+        rpm = np.asarray(buf_rpm, dtype=np.float64)
+        if len(dates) != 1:            # never average across sessions
+            dropped['cross_session'] += 1
+        elif (rpm < TACH_FAULT_MAX).any():
+            # A tachometer fault value anywhere in the block makes the whole
+            # second untrustworthy; keeping it would poison the baseline.
+            dropped['tach_fault'] += 1
+        else:
             chans = {c: np.asarray(buf_ch[c], dtype=np.float64) for c in CHANNELS}
             ident = all(np.array_equal(chans[CHANNELS[0]], chans[c]) for c in CHANNELS[1:])
             row = block_features(buf_ts, rpm, chans, bool(ident))
@@ -194,15 +216,18 @@ def scan_range(job):
                     flush()
             carry = data[last:] if last else data[-OVERLAP:]
             pos += len(raw)
-    return rows, {d: dict(c) for d, c in persec.items()}
+    return rows, {d: dict(c) for d, c in persec.items()}, dict(dropped)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--input', required=True)
     ap.add_argument('--out-dir', required=True)
-    ap.add_argument('--block', type=int, default=2048,
-                    help='samples per non-overlapping feature block')
+    ap.add_argument('--block', type=int, default=8192,
+                    help='samples per non-overlapping feature block '
+                         '(8192 = 1 s at the verified 8192 Hz rate)')
+    ap.add_argument('--fs', type=float, default=FS_HZ,
+                    help='sampling rate in Hz for the frequency axis')
     ap.add_argument('--workers', type=int, default=max(2, (os.cpu_count() or 8) // 3))
     ap.add_argument('--max-bytes', type=float, default=None)
     args = ap.parse_args()
@@ -217,12 +242,13 @@ def main():
     print(f"framing {size/1e9:.1f} GB into {args.block}-sample blocks "
           f"({args.workers} workers)", flush=True)
 
-    all_rows, persec = [], defaultdict(Counter)
+    all_rows, persec, dropped = [], defaultdict(Counter), Counter()
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        for k, (rows, ps) in enumerate(pool.map(scan_range, jobs), 1):
+        for k, (rows, ps, dr) in enumerate(pool.map(scan_range, jobs), 1):
             all_rows.extend(rows)
             for d, c in ps.items():
                 persec[d].update(c)
+            dropped.update(dr)
             print(f"  worker {k}/{args.workers}: +{len(rows):,} blocks", flush=True)
 
     df = pd.DataFrame(all_rows)
@@ -235,23 +261,30 @@ def main():
     # Sampling-rate estimate per session: median records sharing one timestamp.
     fs_est = {d: float(np.median(list(c.values()))) for d, c in persec.items()}
 
-    print(f"\nblocks: {len(df):,}   sessions: {df['session'].nunique()}")
-    print(f"{'session':<12}{'blocks':>9}{'cruise':>8}{'idle':>7}{'transit':>9}"
-          f"{'fs est (Hz)':>13}{'vib std':>10}{'vib |max|':>11}")
+    kept = len(df)
+    tot = kept + sum(dropped.values())
+    print(f"\nblocks kept: {kept:,} of {tot:,}   dropped: "
+          f"tachometer fault {dropped.get('tach_fault', 0):,} "
+          f"({dropped.get('tach_fault', 0)/max(tot,1):.2%}), "
+          f"cross-session {dropped.get('cross_session', 0):,}")
+    print(f"sessions: {df['session'].nunique()}   fs: {args.fs:,.0f} Hz   "
+          f"block: {args.block} samples ({args.block/args.fs:.3f} s, "
+          f"{args.fs/args.block:.2f} Hz resolution)")
+    print(f"\n{'session':<12}{'blocks':>9}{'shaft Hz':>10}{'per-sec obs':>12}"
+          f"{'vib std':>10}{'vib |max|':>11}{'dom freq Hz':>13}")
     ch = CHANNELS[0]
     summary = {}
     for s, g in df.groupby('session'):
         std = g[f'{ch}_std'].median()
         amax = g[f'{ch}_abs_max'].max()
-        summary[s] = dict(blocks=len(g), fs_estimate_hz=fs_est.get(s),
-                          cruise=int((g.regime == 'cruise').sum()),
-                          idle=int((g.regime == 'idle').sum()),
-                          transitions=int(g.rpm_transition.sum()),
+        summary[s] = dict(blocks=len(g), records_per_second_median=fs_est.get(s),
+                          shaft_hz_median=float(g.shaft_hz.median()),
                           vib_std_median=float(std), vib_abs_max=float(amax),
+                          dominant_freq_median_hz=float(g[f'{ch}_dominant_freq'].median()),
                           channels_identical_all=bool(g.channels_identical.all()))
-        print(f"{s:<12}{len(g):>9,}{(g.regime=='cruise').sum():>8,}"
-              f"{(g.regime=='idle').sum():>7,}{g.rpm_transition.sum():>9,}"
-              f"{fs_est.get(s, float('nan')):>13,.0f}{std:>10.5f}{amax:>11.4f}")
+        print(f"{s:<12}{len(g):>9,}{g.shaft_hz.median():>10.3f}"
+              f"{fs_est.get(s, float('nan')):>12,.0f}{std:>10.5f}{amax:>11.4f}"
+              f"{g[f'{ch}_dominant_freq'].median():>13.2f}")
 
     for s, g in df.groupby('session'):
         p = os.path.join(args.out_dir, f'blocks_{s}.parquet')
@@ -262,9 +295,16 @@ def main():
                        bytes_scanned=size, blocks=len(df),
                        feature_columns=[c for c in df.columns if c != 'session'],
                        sessions=summary,
+                       fs_hz=args.fs,
+                       dropped_blocks=dict(dropped),
                        notes=dict(
-                           frequency_units='cycles/sample; multiply by fs_estimate_hz for Hz',
-                           fs_source='median records sharing one 1-second timestamp',
+                           frequency_units='Hz',
+                           fs_source='verified: every record sharing one timestamp '
+                                     'counted across the whole export = 8192',
+                           tachometer='blocks containing values below '
+                                      f'{TACH_FAULT_MAX} dropped as sensor fault, '
+                                      'not slow running',
+                           amplitude_units='unknown — the dataset definition states none',
                            scaling='none — raw units preserved')),
                   f, indent=2, default=float)
     print(f"\nwrote {df['session'].nunique()} parquet files to {args.out_dir}")
