@@ -114,6 +114,11 @@ FS_HZ = 8192.0          # verified by counting records sharing one timestamp
 # worth analysing. The dead-channel session sits at 3.2 and the usable sessions
 # at 160-184, so this sits far from both.
 MIN_HEADROOM_LSB = 10.0
+# A frame can fail the gate simply because that second was quiet. A whole
+# session failing it is a configuration problem, so sessions are judged on the
+# share of frames that pass: the dead-channel session passes 29%, the others
+# 88-100%.
+MIN_SESSION_USABLE_FRAC = 0.5
 # Below this the tachometer is reporting its fault floor (~0.33), not a slow
 # shaft: the speed histogram has an empty gap between 0.5 and 5.0.
 TACH_FAULT_MAX = 3.0
@@ -329,6 +334,7 @@ def main():
         amax = g[f'{ch}_abs_max'].max()
         summary[s] = dict(seconds=len(g), samples_per_second_median=fs_est.get(s),
                           usable=int(g.usable.sum()),
+                          usable_frac=float(g.usable.mean()),
                           std_over_lsb_median=float(g.std_over_lsb.median()),
                           n_distinct_median=float(g[f'{ch}_n_distinct'].median()),
                           cruise=int((g.state == 'cruise').sum()),
@@ -363,21 +369,35 @@ def main():
                                       'floor, not a measured speed; seconds are '
                                       'labelled cruise / non_cruise / mixed and kept',
                            amplitude_units='unknown — the dataset definition states none',
-                           usable_gate=f'signal std >= {MIN_HEADROOM_LSB} quantisation steps',
+                           usable_gate=f'frame: signal std >= {MIN_HEADROOM_LSB} '
+                                       f'quantisation steps; session: >= '
+                                       f'{MIN_SESSION_USABLE_FRAC:.0%} of frames usable',
                            scaling='none — raw units preserved')),
                   f, indent=2, default=float)
-    ok = df[df.usable]
+    frac = df.groupby('session')['usable'].mean()
+    good_sessions = frac[frac >= MIN_SESSION_USABLE_FRAC].index.tolist()
+    bad_sessions = frac[frac < MIN_SESSION_USABLE_FRAC].index.tolist()
+    df['session_usable'] = df['session'].isin(good_sessions)
+
+    print(f"\nsession-level gate (>= {MIN_SESSION_USABLE_FRAC:.0%} of frames usable):")
+    for sess, f_ in frac.sort_values().items():
+        print(f"  {sess}  {f_:>6.1%} usable  ->  "
+              f"{'kept' if sess in good_sessions else 'EXCLUDED (channel misconfigured)'}")
+
+    ok = df[df.usable & df.session_usable]
     if ok['session'].nunique() > 1:
         per = ok.groupby('session')[f'{ch}_std'].median().sort_values()
-        print(f"\nbetween-session drift, usable frames only "
-              f"({ok['session'].nunique()} sessions):")
+        print(f"\nbetween-session drift over usable frames of usable sessions "
+              f"({len(per)} sessions):")
         for sess, v in per.items():
             print(f"  {sess}  vib std median {v:.5f}")
         print(f"  spread {per.max()/per.min():.2f}x "
               f"({per.min():.5f} -> {per.max():.5f})")
-        excl = df[~df.usable]['session'].unique().tolist()
-        if excl:
-            print(f"  excluded as unusable: {', '.join(map(str, excl))}")
+        if bad_sessions:
+            allp = df.groupby('session')[f'{ch}_std'].median()
+            print(f"  for contrast, including everything: "
+                  f"{allp.max()/allp.min():.2f}x — driven by "
+                  f"{', '.join(map(str, bad_sessions))}")
 
     print(f"\nwrote {df['session'].nunique()} parquet files to {args.out_dir}")
     print(f"wrote {meta}")
