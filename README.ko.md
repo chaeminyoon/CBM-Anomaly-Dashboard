@@ -131,6 +131,30 @@ RPM이 입력 특징이라 운전점까지 재구성하며 **스스로 조건화
 재현: `python evaluation/dynamic_threshold_eval.py`. 대시보드 규칙은
 `config.THRESHOLD_MODE`(기본 `conditional`, `static`·`pot` 선택 가능)입니다.
 
+### 실데이터(라벨 없음)로 가져가기
+
+위 비교는 라벨이 필요해서 합성 벤치마크에서만 돌 수 있습니다. 실제 축계 데이터에는
+라벨이 없지만, **조건부 규칙을 도입하게 만든 진단 자체는 라벨이 필요 없었습니다.**
+경보율이 운전점 전반에서 명목값을 지키는지는 정상 기준 데이터 + RPM 채널만으로
+결정되는 성질이므로, `evaluation/threshold_field_audit.py`가 실데이터에서 이를 직접
+측정하고 Precision/Recall/F1은 **일부러 하나도 보고하지 않습니다**:
+
+```bash
+python evaluation/threshold_field_audit.py \
+    --calibration data/field_healthy.parquet \
+    --audit data/field_recent.parquet
+```
+
+배포된 MLflow 모델을 감사하고, 경보율을 운전점별로 분해하며, 임계값 규칙들을
+비교하고, 보정 범위를 벗어난 윈도우를 표시합니다. 합성 코퍼스의 보류 정상 기간에
+돌려보면 **라벨을 한 개도 쓰지 않고** 병리를 재현합니다 — 정적 규칙 편차 18.9%
+(목표 5%), 보정 RPM 범위 밖 윈도우는 안쪽보다 **29배 더 자주** 경보.
+
+이런 보고서를 읽을 때 유념할 점이 하나 있습니다: **학습 데이터 자체를 감사하면
+편차가 6.0%뿐**이고, 그러면 도구도 "조건화가 불필요할 수 있다"고 답합니다. 문제는
+보정이 커버하지 못한 운전점을 방문하는 데이터에서만 드러납니다 — 자기 학습 분포에서
+검증한 파이프라인이 이 문제를 놓치는 이유가 정확히 이것입니다.
+
 ## 저장소 구조
 
 | 경로 | 내용 |
@@ -141,6 +165,7 @@ RPM이 입력 특징이라 운전점까지 재구성하며 **스스로 조건화
 | `evaluation/synthetic_fault_eval.py` | 라벨 기반 벤치마크: 모델별 PR-AUC / P / R / F1, 결함별 recall |
 | `evaluation/dynamic_threshold_eval.py` | 정적 vs 조건부/POT/롤링 임계값 비교, 알람 예산 매칭 검증 |
 | `evaluation/threshold_method_figure.py` | 임계값 규칙 선정 과정을 담은 방법론 그림 생성 |
+| `evaluation/threshold_field_audit.py` | 라벨 없는 실데이터용 임계값 감사 (운전점별 경보율, 커버리지) |
 | `app.py`, `pages/` | Streamlit 대시보드: 실시간 탐지, 배치 분석, 통계/트렌드, 설정 |
 | `utils/model_utils.py` | 모델 로딩(최신 MLflow 런 자동 해석), 예측, 원인 귀속 |
 | `utils/threshold_utils.py` | 임계값 규칙: 정적 분위수, RPM 조건부, POT/EVT 꼬리 적합 |

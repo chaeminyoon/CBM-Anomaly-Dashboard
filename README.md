@@ -144,6 +144,33 @@ itself, as with Isolation Forest.
 Reproduce with `python evaluation/dynamic_threshold_eval.py`. The dashboard's rule is
 `config.THRESHOLD_MODE` (`conditional` by default; `static` and `pot` available).
 
+### Taking this to real (unlabeled) data
+
+The comparison above needs labels, so it can only run on the synthetic benchmark.
+Real shaft data has none — but the *diagnosis* that motivated the conditional rule
+never needed them. Whether a flag rate holds its nominal target across operating
+points is a property of healthy-baseline data plus an RPM channel, so
+`evaluation/threshold_field_audit.py` measures it on real data directly and reports
+no precision/recall/F1 at all:
+
+```bash
+python evaluation/threshold_field_audit.py \
+    --calibration data/field_healthy.parquet \
+    --audit data/field_recent.parquet
+```
+
+It audits the deployed MLflow model, breaks the flag rate down by operating point,
+compares threshold rules, and flags windows outside the calibrated range. Run against
+a held-out healthy period of the synthetic corpus it reproduces the pathology without
+using a single label — static spread 18.9% against a 5% target, and windows outside
+the calibrated RPM range flagged **29× more often** than inside it.
+
+One detail worth keeping in mind when reading such a report: auditing the
+*calibration set itself* shows a spread of only 6.0%, and the tool then says
+conditioning is probably unnecessary. The problem becomes visible only on data that
+visits operating points the calibration never covered — which is exactly why a
+pipeline validated on its own training distribution can miss it.
+
 ## Repository layout
 
 | Path | Contents |
@@ -154,6 +181,7 @@ Reproduce with `python evaluation/dynamic_threshold_eval.py`. The dashboard's ru
 | `evaluation/synthetic_fault_eval.py` | Labeled benchmark: PR-AUC / P / R / F1 per model, per-fault recall |
 | `evaluation/dynamic_threshold_eval.py` | Static vs conditional / POT / rolling thresholds, matched-alarm-budget comparison |
 | `evaluation/threshold_method_figure.py` | Renders the method figure for how that threshold rule was chosen |
+| `evaluation/threshold_field_audit.py` | Label-free threshold audit for real unlabeled data (flag rate by operating point, coverage) |
 | `app.py`, `pages/` | Streamlit dashboard: real-time detection, batch analysis, statistics/trends, settings |
 | `utils/model_utils.py` | Model loading (latest MLflow run auto-resolved), prediction, cause attribution |
 | `utils/threshold_utils.py` | Threshold rules: static quantile, RPM-conditional, POT/EVT tail fit |
