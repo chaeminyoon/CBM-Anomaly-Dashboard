@@ -52,17 +52,18 @@ defaults here:
   1-second grouping and gives 1 Hz resolution, which matters because the shaft
   turns at only ~5.87 rev/s, so 1x/2x/3x harmonics sit at 5.9/11.7/17.6 Hz and
   would be unresolvable in a shorter frame.
-* **The tachometer cannot resolve low speed, but the machine really does
-  stop.** ~2.7% of records read ~0.33 instead of ~5.87, and the shaft-speed
-  histogram is strictly bimodal with an empty gap (1 sample in 52,816 falls
-  between 0.5 and 5.0) — a real deceleration would sweep through it, so the
-  low number is a floor the sensor reports rather than a measured speed. But
-  the vibration in those seconds is not corrupt: it is a clean signal at 2.7x
-  smaller amplitude (std 0.00104 against 0.00275), which is what a stopped or
-  barely-turning shaft looks like. So these are a genuine second machine
-  state, not a fault to discard. They are labelled `non_cruise` and kept, with
-  the tachometer *magnitude* treated as uninformative there; calibration and
-  scoring should use one state at a time.
+* **The tachometer flickers to a floor value; the vibration channel does
+  not.** ~2.7% of records read ~0.33 instead of ~5.87, in short bursts (tens of
+  samples, i.e. a few ms) scattered through **most** seconds — 90% of seconds
+  contain at least one. The shaft-speed histogram is strictly bimodal with an
+  empty gap (1 sample in 52,816 between 0.5 and 5.0), so the low value is a
+  sensor floor, not a measured speed: a real deceleration would sweep through
+  the gap. Two consequences drive the code here. Dropping any second that
+  contains a burst would discard ~90% of the data over a tachometer
+  limitation, so nothing is dropped. And because vibration is a separate
+  channel, its statistics are computed over every sample, while shaft speed is
+  computed from the valid samples only and `tach_floor_frac` is carried as a
+  data-quality column.
 
 Amplitude units remain unknown: the dataset definition states none. Spectral
 features are in Hz; vibration magnitudes are in whatever unit the export uses.
@@ -141,14 +142,15 @@ def block_features(ts, rpm, chans, channels_identical, fs=FS_HZ):
         f'{RPM_COL}_max': float(rpm.max()),
         'channels_identical': channels_identical,
     }
-    # The tachometer floor (~0.33) marks a stopped/barely-turning shaft but does
-    # not measure it, so report the state and the fraction, and only report a
-    # shaft rate when the second is entirely at speed.
-    fault_frac = float((rpm < TACH_FAULT_MAX).mean())
-    row['tach_fault_frac'] = fault_frac
-    row['state'] = ('cruise' if fault_frac == 0.0
-                    else 'non_cruise' if fault_frac == 1.0 else 'mixed')
-    row['shaft_hz'] = float(rpm.mean()) if fault_frac == 0.0 else float('nan')
+    # The floor (~0.33) is not a speed, so shaft rate comes from the valid
+    # samples only. A second is called stopped when the floor dominates it;
+    # short bursts are a quality issue, not a change of machine state.
+    valid = rpm >= TACH_FAULT_MAX
+    floor_frac = float((~valid).mean())
+    row['tach_floor_frac'] = floor_frac
+    row['state'] = 'stopped' if floor_frac > 0.5 else 'cruise'
+    row['shaft_hz'] = float(rpm[valid].mean()) if valid.any() else float('nan')
+    row['shaft_hz_std'] = float(rpm[valid].std()) if valid.sum() > 1 else float('nan')
     # When the delivered channels are byte-identical there is one real signal;
     # featurising all four would just add perfectly collinear columns, which
     # hurts both Isolation Forest splits and autoencoder reconstruction.
@@ -279,11 +281,14 @@ def main():
     print(f"\nseconds featurised: {kept:,}   skipped as incomplete "
           f"(worker boundaries): {dropped.get('incomplete_second', 0):,}")
     st = df['state'].value_counts().to_dict()
-    print(f"states: " + "  ".join(f"{k} {v:,}" for k, v in st.items()))
+    print("states: " + "  ".join(f"{k} {v:,}" for k, v in st.items())
+          + f"   |  tachometer floor per second: median "
+            f"{df.tach_floor_frac.median():.2%}, "
+            f"seconds with any {float((df.tach_floor_frac > 0).mean()):.1%}")
     print(f"sessions: {df['session'].nunique()}   fs: {args.fs:,.0f} Hz   "
           f"frame: 1 s ({args.fs/8192:.2f} Hz resolution)")
-    print(f"\n{'session':<12}{'seconds':>9}{'cruise':>8}{'non_cr':>8}{'mixed':>7}"
-          f"{'shaft Hz':>10}{'vib std':>10}{'vib |max|':>11}{'dom Hz':>9}")
+    print(f"\n{'session':<12}{'seconds':>9}{'cruise':>8}{'stopped':>9}"
+          f"{'floor %':>9}{'shaft Hz':>10}{'vib std':>10}{'vib |max|':>11}{'dom Hz':>9}")
     ch = CHANNELS[0]
     summary = {}
     for s, g in df.groupby('session'):
@@ -292,19 +297,16 @@ def main():
         cru = g[g.state == 'cruise']
         summary[s] = dict(seconds=len(g), samples_per_second_median=fs_est.get(s),
                           cruise=int((g.state == 'cruise').sum()),
-                          non_cruise=int((g.state == 'non_cruise').sum()),
-                          mixed=int((g.state == 'mixed').sum()),
-                          shaft_hz_median=float(cru.shaft_hz.median()) if len(cru) else None,
-                          vib_std_median_cruise=float(cru[f'{ch}_std'].median()) if len(cru) else None,
-                          vib_abs_max=float(amax),
-                          dominant_freq_median_hz=float(cru[f'{ch}_dominant_freq'].median()) if len(cru) else None,
+                          stopped=int((g.state == 'stopped').sum()),
+                          tach_floor_frac_median=float(g.tach_floor_frac.median()),
+                          shaft_hz_median=float(g.shaft_hz.median()),
+                          vib_std_median=float(std), vib_abs_max=float(amax),
+                          dominant_freq_median_hz=float(g[f'{ch}_dominant_freq'].median()),
                           channels_identical_all=bool(g.channels_identical.all()))
-        cs = cru[f'{ch}_std'].median() if len(cru) else float('nan')
         print(f"{s:<12}{len(g):>9,}{(g.state=='cruise').sum():>8,}"
-              f"{(g.state=='non_cruise').sum():>8,}{(g.state=='mixed').sum():>7,}"
-              f"{(cru.shaft_hz.median() if len(cru) else float('nan')):>10.3f}"
-              f"{cs:>10.5f}{amax:>11.4f}"
-              f"{(cru[f'{ch}_dominant_freq'].median() if len(cru) else float('nan')):>9.1f}")
+              f"{(g.state=='stopped').sum():>9,}{g.tach_floor_frac.median():>8.2%}"
+              f"{g.shaft_hz.median():>10.3f}{std:>10.5f}{amax:>11.4f}"
+              f"{g[f'{ch}_dominant_freq'].median():>9.1f}")
 
     for s, g in df.groupby('session'):
         p = os.path.join(args.out_dir, f'blocks_{s}.parquet')
