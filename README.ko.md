@@ -11,6 +11,7 @@
   <img src="https://img.shields.io/badge/MLflow-Tracking-0194E2?logo=mlflow&logoColor=white" alt="MLflow">
   <img src="https://img.shields.io/badge/Streamlit-Dashboard-FF4B4B?logo=streamlit&logoColor=white" alt="Streamlit">
   <img src="https://img.shields.io/badge/Benchmark-F1%200.93-green.svg" alt="F1 0.93">
+  [![CI](https://github.com/chaeminyoon/CBM-Anomaly-Dashboard/actions/workflows/ci.yml/badge.svg)](https://github.com/chaeminyoon/CBM-Anomaly-Dashboard/actions/workflows/ci.yml)
 </p>
 
 선박 추진축의 진동·RPM 센서는 라벨 없는 데이터를 끊임없이 쏟아냅니다. 이 프로젝트는
